@@ -1,0 +1,7 @@
+ollama/
+models/
+__pycache__/
+*.log
+rebug-server.pid
+rebug-portable.tar.gz
+rebug-portable.tar.gz.tmp

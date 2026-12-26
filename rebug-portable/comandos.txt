@@ -1,0 +1,111 @@
+REBUG — comandos disponibles
+=============================
+Ver esta lista:  rebug command
+(La conexión con el servidor Ollama es siempre directa por 127.0.0.1:
+sin proxies externos ni DNS. Las descargas de modelos y la web sí
+pueden usar el proxy del sistema si lo tienes configurado.)
+
+INICIO RÁPIDO (instalado en el sistema: funciona desde cualquier carpeta)
+-------------
+rebug                                     Chat con herramientas + servidor en segundo plano; sin modelo usa llama3.2:3b
+rebug run <modelo> [prompt...]            Chat con herramientas y permiso permanente (workspace = carpeta actual)
+rebug run model [prompt...]               Comodín: usa el modelo por defecto (llama3.2:3b)
+rebug run <modelo> "resume README.md"     Una sola pregunta con herramientas y salir
+rebug fast ["<prompt>"]                   Rápido: llama3.2:1b, respuestas cortas (o rebug fast <modelo>)
+rebug warm [modelo]                       Precargar modelo + caché del prefijo (quita la lentitud del 1er uso)
+rebug agente <modelo> [flags]             Igual, pasando flags de agente.py
+rebug chat <modelo>                       ollama run puro, SIN herramientas
+rebug prompt                              Editar la descripción por defecto del bot (prompt.txt)
+rebug prompt ver                          Ver la descripción del bot
+rebug prompt restaurar                    Restaurar la descripción por defecto
+rebug command                             Mostrar esta lista de comandos
+rebug status                              ¿Servidor arriba? Modelos cargados
+rebug apagar                              Parar el servidor auto-arrancado
+
+MODOS (esfuerzo, como en OpenCode)
+----------------------------------
+rebug fast <modelo> [prompt...]           Modo fast: corto y pocos pasos (sin modelo: llama3.2:1b)
+rebug normal <modelo> [prompt...]         Modo normal (rápido, defecto del modelo)
+rebug high <modelo> [prompt...]           Modo high: piensa más, contexto 16k
+rebug xhigh <modelo> [prompt...]          Modo xhigh: think=high, contexto 32k
+rebug max <modelo> [prompt...]            Modo max: think=max, tokens y pasos al máximo (lento)
+rebug run --modo high <modelo> ...        Modo con flag (también --mode / --effort / --modo=high)
+Aliases aceptados: hight, xhight, alto, xh, máximo
+Dentro del chat:  /modo                      Ver el modo actual
+Dentro del chat:  /modo high                 Cambiar de modo en caliente
+Modo por defecto: REBUG_MODO en config.env (normal si no se cambia)
+
+DENTRO DEL CHAT (agente con herramientas)
+-----------------------------------------
+/modo [fast|normal|high|xhigh|max]          Ver o cambiar el modo
+/limpiar                                    Reiniciar el contexto de la conversación
+/salir                                      Salir (también /exit o Ctrl+C)
+
+Herramientas del modelo (con permiso permanente en el chat rápido):
+  ejecutar_comando, leer_archivo, escribir_archivo,
+  listar_carpeta, buscar_en_archivos, navegar_web
+Mientras piensa o ejecuta se ve un loading animado (Thinking...);
+el detalle de la herramienta queda oculto y el texto final del
+modelo sale en rojo sangre oscuro en la terminal.
+
+SERVIDOR LOCAL (segundo plano, ya viene incluido)
+-------------------------------------------------
+rebug serve                               Arrancar el servidor Ollama en primer plano
+rebug list                                Modelos descargados (auto-arranca el servidor)
+rebug ps                                  Modelos cargados ahora mismo
+rebug pull <modelo>                       Descargar un modelo
+rebug show <modelo>                       Ficha de un modelo
+rebug rm <modelo>                         Borrar un modelo
+rebug cp <origen> <destino>               Copiar un modelo
+rebug stop <modelo>                       Descargar un modelo de la memoria
+rebug push <modelo>                       Subir un modelo al registro
+Parar el servidor en segundo plano:  rebug apagar   (o systemctl stop rebug)
+Log del servidor:                   ~/.local/state/rebug/rebug-server.log
+
+INSTALACIÓN Y MANTENIMIENTO
+---------------------------
+install-sistema.sh                          Instala en el sistema (/usr/local, /etc/rebug, /var/lib/rebug)
+./install-nuestro.sh                        Respaldo portable: descomprime en ./ollama, sin sudo/systemd
+./install.sh                                Instalador oficial de Ollama (no hace falta con rebug)
+python3 /usr/local/share/rebug/agente.py --help   Flags del agente (directo, sin wrapper)
+rebug --version                           Versión del binario Ollama
+rebug --help                              Ayuda del binario Ollama oficial
+
+FLAGS ÚTILES DE agente.py (vía rebug agente ...)
+--------------------------------------------------
+--modo normal|high|xhigh|max                 Modo de esfuerzo
+--workspace <carpeta>                        Carpeta de trabajo (def.: carpeta actual)
+--warmup                                     Precargar modelo + caché del prefijo (lo usa rebug warm)
+--host <host:puerto>                         Servidor (def.: 127.0.0.1:11434, directo sin proxy)
+--prompt "..."                               Una sola pregunta y salir
+--yes                                        Permiso permanente sin confirmar (ya es el default en rebug run)
+--confirmar                                  Volver a pedir confirmación antes de comandos/escribir
+--num-ctx <n>                                Contexto (def.: el del modo)
+--threads <n>                                Hilos (def.: núcleos de la máquina)
+--temperature <x>                            Temperatura (def.: la del modo)
+--max-steps <n>                              Rondas de herramientas por turno (def.: las del modo)
+--prompt-default                             Imprimir la plantilla de descripción del bot
+
+INSTALACIÓN REMOTA (una línea, desde GitHub Releases)
+-----------------------------------------------------
+curl -fsSL https://raw.githubusercontent.com/maxgrok6996-cell/blank/main/install-rebug.sh | bash
+  Descarga el paquete, lo extrae en rebug-portable y lo instala.
+  Variables: REBUG_HOME=<destino>  REBUG_TAG=<tag>  REBUG_FORCE=1 (redescargar)
+Manual: descarga rebug-portable.tar.gz y rebug-portable.tar.gz.sha256
+  desde https://github.com/maxgrok6996-cell/blank/releases/tag/v1.0
+  y verifica con:  sha256sum -c rebug-portable.tar.gz.sha256
+
+PAQUETE PORTABLE (instalar rebug en cualquier máquina)
+-------------------------------------------------------
+./empaquetar.sh                             Crear rebug-portable.tar.gz con todo (incl. binario Ollama)
+Instalar en otra carpeta o máquina:
+  tar -xzf rebug-portable.tar.gz && cd rebug-portable
+  ./install-nuestro.sh                      Reusa el binario incluido y ajusta config.env a esa máquina
+  rebug run <modelo>
+Si cambias de arquitectura (x86_64/arm64): borra ollama/ y re-ejecuta
+./install-nuestro.sh para descargar el binario correcto.
+
+Configuración rápida del servidor: /etc/rebug/config.env (KEEP_ALIVE=-1,
+contexto 4096, KV-cache, flash attention...; se regenera con install-sistema.sh).
+En portable, config.env junto a rebug. Descripción del bot: prompt.txt
+(/usr/local/share/rebug/prompt.txt, editable con rebug prompt).
