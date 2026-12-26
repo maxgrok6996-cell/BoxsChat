@@ -13,13 +13,26 @@
 #     /var/lib/rebug/models), con servicio systemd si está activo;
 #   * descarga el modelo por defecto (BOXINSTALL_MODEL, llama3.2:3b;
 #     `none` para saltar) y lo precarga con warm desde /.
-# Ya no se genera ningún tarball: el binario de Ollama no cabe en git y
-# se descarga en la máquina destino (igual que el instalador oficial).
+# Con --tar genera además rebug-sistema.tar.gz (+ .sha256) en la raíz
+# del repo: paquete para GitHub Release (como el portable de Vortex)
+# con las fuentes, boxinstall.sh y Ollama ya descomprimido (sin
+# modelos), para instalar offline con ./install-sistema.sh. Ese
+# tarball NO se commitea (2 GB; está en .gitignore): solo se sube
+# como asset de una Release.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$ROOT")"
-OUT="${1:-$REPO_ROOT/boxinstall.sh}"
+TAR=0; OUT=""
+for _a in "$@"; do
+  case "$_a" in
+    --tar) TAR=1 ;;
+    --*) echo "ERROR: flag no reconocido: $_a (usa --tar)" >&2; exit 1 ;;
+    *) [ -z "$OUT" ] || { echo "ERROR: salida repetida: $_a" >&2; exit 1; }; OUT="$_a" ;;
+  esac
+done
+unset _a
+OUT="${OUT:-$REPO_ROOT/boxinstall.sh}"
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
 status() { echo ">>> $*"; }
@@ -290,3 +303,52 @@ Subir este instalador a git:
   git commit -m "..." && git push
 Variables en destino: BOXINSTALL_MODEL=none | BOXINSTALL_NO_WARM=1 | BOXINSTALL_FORCE_OLLAMA=1
 EOF
+
+# --- Opcional (--tar): paquete offline para GitHub Release -----------------
+if [ "$TAR" = 1 ]; then
+  TAR_OUT="$REPO_ROOT/rebug-sistema.tar.gz"
+  PREFIX="rebug-sistema"
+  SRC_OLLAMA="${BOX_OLLAMA_DIR:-/usr/local/lib/ollama}"
+  if [ ! -x "$SRC_OLLAMA/bin/ollama" ] && [ -x "$ROOT/ollama/bin/ollama" ]; then
+    SRC_OLLAMA="$ROOT/ollama"
+  fi
+  [ -x "$SRC_OLLAMA/bin/ollama" ] \
+    || error "falta el binario Ollama ($SRC_OLLAMA/bin/ollama): instala el sistema primero (./install-sistema.sh)"
+  TAR_STAGE="$(mktemp -d)"
+  trap 'rm -rf "$TAR_STAGE"' EXIT
+  mkdir -p "$TAR_STAGE/$PREFIX/ollama"
+  for f in rebug agente.py prompt.txt comandos.txt empaquetar.sh \
+           install-sistema.sh install-nuestro.sh install-rebug.sh \
+           install.sh .gitignore; do
+    cp -a "$ROOT/$f" "$TAR_STAGE/$PREFIX/$f"
+  done
+  cp -a "$OUT" "$TAR_STAGE/$PREFIX/boxinstall.sh"
+  status "Copiando Ollama ya descomprimido desde $SRC_OLLAMA ..."
+  cp -a "$SRC_OLLAMA/." "$TAR_STAGE/$PREFIX/ollama/"
+  BROKEN="$(find "$TAR_STAGE/$PREFIX/ollama" -type l ! -exec test -e {} \; -print | head -n 5)"
+  [ -z "$BROKEN" ] || error "symlinks rotos dentro del paquete: $BROKEN"
+  status "Comprimiendo $TAR_OUT (gzip -1; puede tardar) ..."
+  tar -cf - -C "$TAR_STAGE" "$PREFIX" | gzip -1 > "$TAR_OUT.tmp"
+  mv "$TAR_OUT.tmp" "$TAR_OUT"
+  if tar -tvzf "$TAR_OUT" | grep -q " -> $PREFIX/"; then
+    error "el paquete contiene symlinks con destino $PREFIX/... (rotos); no publicar"
+  fi
+  SIZE="$(stat -c%s "$TAR_OUT")"
+  [ "$SIZE" -lt 2147483648 ] \
+    || error "$TAR_OUT pesa $SIZE bytes (>= 2 GiB, límite de asset de GitHub); hace falta compresión más fuerte"
+  (cd "$REPO_ROOT" && sha256sum "$(basename "$TAR_OUT")" > "$(basename "$TAR_OUT").sha256")
+  rm -rf "$TAR_STAGE"; trap - EXIT
+  status "Generado: $TAR_OUT ($(du -h "$TAR_OUT" | cut -f1), $SIZE bytes)"
+  sha256sum "$TAR_OUT"
+  echo "--- primeras entradas del paquete ---"
+  tar -tzf "$TAR_OUT" | head -n 15 || true
+  cat <<EOF2
+Paquete offline (asset de Release, no commitear el .tar.gz):
+  tar -xzf rebug-sistema.tar.gz && cd rebug-sistema
+  ./install-sistema.sh        # usa el Ollama incluido, sin descargar binario
+  rebug pull llama3.2:3b      # modelos no incluidos (a propósito)
+Subir a GitHub Release:
+  gh release create vX.Y.Z rebug-sistema.tar.gz rebug-sistema.tar.gz.sha256 \\
+    -R maxgrok6996-cell/BoxsChat --title "..." --notes "..."
+EOF2
+fi
