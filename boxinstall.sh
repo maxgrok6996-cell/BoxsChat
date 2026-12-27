@@ -1,6 +1,6 @@
 #!/bin/sh
 # boxinstall.sh — Rebug: instalación de SISTEMA en un comando:
-#   curl -fsSL https://raw.githubusercontent.com/maxgrok6996-cell/VIPbox/main/boxinstall.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/maxgrok6996-cell/BoxsChat/refs/heads/main/boxinstall.sh | sh
 # Generado por empaquetar.sh desde rebug-portable/ — no editar a mano;
 # edita las fuentes y regenera con ./empaquetar.sh.
 # Hace: Ollama en /usr/local/lib/ollama, `rebug`/`ollama` en PATH,
