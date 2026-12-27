@@ -1,0 +1,835 @@
+From 5404725a14d6931df7aaaaa03764c794470898b7 Mon Sep 17 00:00:00 2001
+From: maxgrok6996-cell <maxgrok6996@gmail.com>
+Date: Sun, 27 Dec 2026 00:46:44 +0000
+Subject: [PATCH] Rebug: rebug cli (latest, modos OpenCode, tools/web, Code
+ Mode) y contexto 16384
+
+---
+ boxinstall.sh                     | 317 +++++++++++++++++++++++++++++-
+ rebug-portable/comandos.txt       |  41 ++++
+ rebug-portable/config.env         |   2 +-
+ rebug-portable/empaquetar.sh      |   8 +-
+ rebug-portable/install-nuestro.sh |   4 +-
+ rebug-portable/install-sistema.sh |   6 +-
+ rebug-portable/rebug              | 270 ++++++++++++++++++++++++-
+ 7 files changed, 635 insertions(+), 13 deletions(-)
+
+diff --git a/boxinstall.sh b/boxinstall.sh
+index 7177b4e..31b8709 100755
+--- a/boxinstall.sh
++++ b/boxinstall.sh
+@@ -28,6 +28,10 @@ cat > "$STAGE/rebug" <<'__BOX_PAYLOAD_rebug__'
+ #   `rebug run --modo high <modelo> ...`, o `/modo high` dentro del chat.
+ #   rebug fast                      Modo rápido con llama3.2:1b (sin modelo explícito).
+ #   rebug warm [modelo]             Precargar modelo + caché del prefijo (quita el frío).
++#   rebug cli [modelo] [args...]    OpenCode (@opencode/cli) aislado y temporal
++#                                     con TODOS tus modelos locales de Ollama
++#                                     (proveedor «Rebug»); instala @opencode/cli
++#                                     si falta y no toca el OpenCode normal.
+ #   rebug prompt [ver|restaurar]    Editar/ver/restaurar la descripción del bot (prompt.txt).
+ #   rebug command                   Listar todos los comandos (comandos.txt).
+ #   rebug apagar                    Parar el servidor en segundo plano.
+@@ -72,7 +76,7 @@ export OLLAMA_MODEL="${OLLAMA_MODEL:-llama3.2:3b}"
+ if [ $# -gt 0 ]; then
+   _args=("$@")
+   case "${_args[0]:-}" in
+-    run|agente|agent|chat|chat-tools|run-puro)
++    run|agente|agent|chat|chat-tools|run-puro|cli|opencode)
+       case "${_args[1]:-}" in
+         model|modelo) _args[1]="$OLLAMA_MODEL" ;;
+         --modo|--mode|--effort)
+@@ -255,6 +259,268 @@ _es_prompt() {
+   return 0
+ }
+ 
++# --- rebug cli: OpenCode (@opencode/cli) aislado, temporal y efímero ---
++# Solo existe en esta rama: usa el MISMO servidor Ollama local y los
++# modelos ya descargados (proveedor «Rebug»: rebug/<modelo>), pero con
++# config/datos/sesiones en una carpeta temporal propia (--standalone +
++# XDG_* propios) que se borra al salir. El OpenCode normal del usuario
++# y el resto de comandos de rebug quedan intactos.
++#   rebug cli                  modelo por defecto (o el más reciente descargado)
++#   rebug cli latest [args]    el modelo local descargado más recientemente
++#   rebug cli ... --modo high  variantes OpenCode normal|high|xhigh|max
++#   rebug cli <modelo> [args]  ese modelo local; el resto pasa a opencode
++#   rebug cli run "..."        args de opencode tal cual (run, --help...)
++run_opencode_cli() {
++  # 1) Binario de @opencode/cli: si ya está, se ignora; si falta, se
++  #    instala una sola vez con el comando oficial. Un binario `opencode`
++  #    suelto solo vale si es V2 (p. ej. instalado por curl); el de V1
++  #    (opencode-ai) no entiende esta config, así que manda el paquete npm.
++  local oc_bin="" _npm_prefix="" _ver=""
++  _npm_prefix="$(command -v npm >/dev/null 2>&1 && npm prefix -g 2>/dev/null || true)"
++  if [ -n "${REBUG_OPENCODE_BIN:-}" ] && [ -x "${REBUG_OPENCODE_BIN}" ]; then
++    oc_bin="$REBUG_OPENCODE_BIN"
++  elif [ -n "$_npm_prefix" ] && npm list -g @opencode/cli --depth=0 2>/dev/null | grep -q '@opencode/cli@'; then
++    if command -v opencode >/dev/null 2>&1; then oc_bin="$(command -v opencode)"
++    elif [ -x "$_npm_prefix/bin/opencode" ]; then oc_bin="$_npm_prefix/bin/opencode"; fi
++  elif command -v opencode >/dev/null 2>&1; then
++    _ver="$(opencode --version 2>/dev/null | head -n 1 || true)"
++    case "$_ver" in *v[2-9].*) oc_bin="$(command -v opencode)" ;; esac
++  fi
++  if [ -z "$oc_bin" ]; then
++    command -v npm >/dev/null 2>&1 || {
++      echo "ERROR: falta npm (Node.js) para instalar @opencode/cli (https://nodejs.org/)." >&2; exit 1; }
++    echo ">>> No está @opencode/cli: instalándolo..." >&2
++    npm install -g @opencode/cli --allow-scripts=@opencode/cli --force
++    hash -r 2>/dev/null || true
++    _npm_prefix="$(npm prefix -g 2>/dev/null || true)"
++    if [ -n "$_npm_prefix" ] && [ -x "$_npm_prefix/bin/opencode" ]; then
++      oc_bin="$_npm_prefix/bin/opencode"
++    elif command -v opencode >/dev/null 2>&1; then
++      oc_bin="$(command -v opencode)"
++    fi
++  fi
++  [ -n "$oc_bin" ] && [ -x "$oc_bin" ] || {
++    echo "ERROR: @opencode/cli no dejó un binario 'opencode' ejecutable (npm prefix -g: ${_npm_prefix:-?})." >&2; exit 1; }
++
++  # Ayuda/versión de OpenCode: directa, sin servidor ni modelos.
++  case "${1:-}" in
++    -h|--help|-v|--version) exec "$oc_bin" "$@" ;;
++  esac
++
++  # 2) Servidor local de siempre + inventario de modelos DESCARGADOS.
++  ensure_server
++  command -v python3 >/dev/null 2>&1 || {
++    echo "ERROR: falta python3 (rebug cli lo necesita para leer los modelos y generar la config temporal)." >&2; exit 1; }
++  local _tags="" _modelos="" modelo_cli="" _ctx=""
++  _tags="$(curl --noproxy '*' -fsS --max-time 5 "http://${HOST_HTTP}/api/tags")" || {
++    echo "ERROR: el servidor Ollama no respondió en /api/tags ($OLLAMA_HOST)." >&2; exit 1; }
++  # El más reciente primero: modified_at de /api/tags (cuándo se
++  # descargó/creó el modelo); sin ese campo manda el orden del servidor.
++  _modelos="$(printf '%s' "$_tags" | python3 -c 'import json,sys; ms=[m for m in json.load(sys.stdin).get("models", []) if m.get("name")]; ms.sort(key=lambda m: m.get("modified_at") or "", reverse=True); [print(m["name"]) for m in ms]')"
++  [ -n "$_modelos" ] || {
++    echo "ERROR: no hay modelos locales descargados. Descarga uno: rebug pull ${OLLAMA_MODEL:-llama3.2:3b}" >&2; exit 1; }
++
++  # Modo OpenCode (como en el resto de rebug): --modo/--mode/--effort se
++  # consume aquí y fija la variante por defecto + el contexto anunciado;
++  # todo lo demás pasa a opencode tal cual. Def.: REBUG_CLI_MODO|normal.
++  local _modo_cli="" _args2=()
++  _modo_cli="$(modo_de_arg "${REBUG_CLI_MODO:-normal}")" || {
++    echo "ERROR: REBUG_CLI_MODO no válido: ${REBUG_CLI_MODO} (normal|high|xhigh|max)" >&2; exit 1; }
++  while [ $# -gt 0 ]; do
++    case "$1" in
++      --modo|--mode|--effort)
++        [ $# -ge 2 ] || { echo "ERROR: $1 necesita un valor (normal|high|xhigh|max)" >&2; exit 1; }
++        _modo_cli="$(modo_de_arg "$2")" || { echo "ERROR: modo no válido: $2 (normal|high|xhigh|max)" >&2; exit 1; }
++        shift 2 ;;
++      --modo=*|--mode=*|--effort=*)
++        _modo_cli="$(modo_de_arg "${1#*=}")" || { echo "ERROR: modo no válido: ${1#*=} (normal|high|xhigh|max)" >&2; exit 1; }
++        shift ;;
++      *) _args2+=("$1"); shift ;;
++    esac
++  done
++  [ "$_modo_cli" = fast ] && _modo_cli=normal
++  if [ "${#_args2[@]}" -gt 0 ]; then set -- "${_args2[@]}"; else set --; fi
++  unset _args2
++
++  # 3) Modelo inicial: el 1er argumento solo se consume como modelo si
++  #    es `latest` (el más reciente, 1º de la lista ordenada), está
++  #    descargado, es el comodín model/modelo ya traducido al defecto,
++  #    o un nombre sin tag de un modelo :latest. Cualquier otra cosa
++  #    (run, --auto, una ruta...) pasa tal cual a opencode.
++  if [ $# -gt 0 ]; then
++    if [ "$1" = "latest" ]; then
++      modelo_cli="$(printf '%s\n' "$_modelos" | head -n 1)"; shift
++    elif [ "$1" = "$OLLAMA_MODEL" ]; then modelo_cli="$1"; shift
++    elif printf '%s\n' "$_modelos" | grep -qxF -- "$1"; then modelo_cli="$1"; shift
++    elif printf '%s\n' "$_modelos" | grep -qxF -- "$1:latest"; then modelo_cli="$1:latest"; shift; fi
++  fi
++  if [ -z "$modelo_cli" ] || ! printf '%s\n' "$_modelos" | grep -qxF -- "$modelo_cli"; then
++    if printf '%s\n' "$_modelos" | grep -qxF -- "$OLLAMA_MODEL"; then modelo_cli="$OLLAMA_MODEL"
++    else modelo_cli="$(printf '%s\n' "$_modelos" | head -n 1)"; fi
++  fi
++
++  # 4) Aislamiento temporal: todo el estado de OpenCode vive en una
++  #    carpeta mktemp que se borra al salir (trap, también con Ctrl+C).
++  case "${OLLAMA_CONTEXT_LENGTH:-4096}" in
++    ''|*[!0-9]*) _ctx=4096 ;;
++    0) _ctx=4096 ;;
++    *) _ctx="$OLLAMA_CONTEXT_LENGTH" ;;
++  esac
++  # Contexto deseado según el modo (el generador lo topa al máximo real
++  # de cada modelo vía /api/show): normal>=8k, high 16k, xhigh|max 32k.
++  local _modo_ctx=8192
++  case "$_modo_cli" in
++    high) _modo_ctx=16384 ;;
++    xhigh|max) _modo_ctx=32768 ;;
++  esac
++  local iso=""
++  iso="$(mktemp -d "${TMPDIR:-/tmp}/rebug-cli.XXXXXX")" || { echo "ERROR: mktemp -d falló." >&2; exit 1; }
++  REBUG_CLI_ISO="$iso"
++  trap 'rm -rf -- "$REBUG_CLI_ISO"' EXIT
++  trap 'exit 130' INT
++  trap 'exit 143' TERM
++  mkdir -p "$iso/config" "$iso/xdg-config" "$iso/data" "$iso/cache" "$iso/state"
++
++  # Config V2 efímera: proveedor «Rebug» (OpenAI-compatible contra el
++  # Ollama local) con cada modelo descargado tal cual, capacidades y
++  # variantes según /api/show de cada modelo (thinking/tools/vision y
++  # contexto máximo real). Permisos: todo activado (archivos, shell,
++  # web, subagentes, skills) salvo leer .env, que pide aprobación.
++  REBUG_CLI_TAGS="$_tags" REBUG_CLI_HOST="$HOST_HTTP" REBUG_CLI_CTX="$_ctx" \
++  REBUG_CLI_MODE_CTX="$_modo_ctx" REBUG_CLI_MODO="$_modo_cli" \
++  REBUG_CLI_DEFAULT="$modelo_cli" python3 - "$iso/config/opencode.json" <<'__REBUG_CLI_CFG__'
++import json, os, sys, urllib.request
++
++host = os.environ["REBUG_CLI_HOST"]
++server_ctx = int(os.environ["REBUG_CLI_CTX"])
++mode_ctx = int(os.environ["REBUG_CLI_MODE_CTX"])
++modo = os.environ.get("REBUG_CLI_MODO", "normal")
++default_model = os.environ["REBUG_CLI_DEFAULT"]
++
++
++def show(name):
++    """Capacidades reales del modelo en Ollama (best-effort)."""
++    try:
++        req = urllib.request.Request(
++            "http://" + host + "/api/show",
++            data=json.dumps({"name": name}).encode(),
++            headers={"Content-Type": "application/json"})
++        with urllib.request.urlopen(req, timeout=3) as r:
++            return json.loads(r.read() or b"{}")
++    except Exception:
++        return {}
++
++
++def model_ctx(info):
++    vals = [v for k, v in (info or {}).items()
++            if k.endswith("context_length") and isinstance(v, (int, float))]
++    return int(max(vals)) if vals else None
++
++
++# Solo para modelos con thinking: reasoning_effort en un modelo que no
++# razona hace que Ollama responda 400. El contexto va en body.options
++# (la petición lo lleva; el servidor /v1 fija el suyo, ver comandos.txt).
++VARIANTES_THINKING = [
++    {"id": "high", "settings": {"reasoningEffort": "high", "temperature": 0.2}},
++    {"id": "xhigh", "settings": {"reasoningEffort": "high", "temperature": 0.2},
++     "body": {"options": {"num_ctx": 32768}}},
++    {"id": "max", "settings": {"reasoningEffort": "high", "temperature": 0.1},
++     "body": {"options": {"num_ctx": 32768, "num_predict": 8192}}},
++]
++
++models = {}
++thinking = {}
++for m in json.loads(os.environ["REBUG_CLI_TAGS"]).get("models", []):
++    name = m.get("name")
++    if not name:
++        continue
++    s = show(name)
++    caps = s.get("capabilities") or []
++    thinking[name] = "thinking" in caps
++    eff = max(server_ctx, mode_ctx)
++    mc = model_ctx(s.get("model_info"))
++    if mc:
++        eff = min(eff, mc)
++    variants = [{"id": "normal", "settings": {"temperature": 0.2}}]
++    if thinking[name]:
++        variants += VARIANTES_THINKING
++    models[name] = {
++        "name": name,
++        "capabilities": {
++            "tools": ("tools" in caps) if caps else True,
++            "input": ["text", "image"] if "vision" in caps else ["text"],
++            "output": ["text"],
++        },
++        "limit": {"context": eff, "output": min(4096, eff)},
++        "variants": variants,
++    }
++
++cfg = {
++    "$schema": "https://opencode.ai/config.json",
++    "model": "rebug/" + default_model,
++    "update": "disable",
++    "websearch": {"provider": "tinyfish"},
++    "permissions": [
++        {"action": a, "resource": "*", "effect": "allow"}
++        for a in ("read", "edit", "glob", "grep", "shell", "webfetch",
++                  "websearch", "subagent", "skill", "question",
++                  "external_directory")
++    ] + [
++        # Code Mode (execute) siempre activado, como en OpenCode normal.
++        {"action": "execute", "resource": "*", "effect": "allow"},
++        {"action": "read", "resource": "*.env", "effect": "ask"},
++        {"action": "read", "resource": "*.env.*", "effect": "ask"},
++        {"action": "read", "resource": "*.env.example", "effect": "allow"},
++    ],
++    "providers": {
++        "rebug": {
++            "name": "Rebug",
++            "package": "@opencode/ai/providers/openai-compatible",
++            "settings": {
++                "baseURL": "http://" + host + "/v1",
++                "apiKey": "ollama",
++                # Modelos locales en CPU: el primer token (carga +
++                # prefill del prompt de OpenCode) puede tardar minutos;
++                # sin esto OpenCode corta a los 5 min por defecto.
++                "headerTimeout": 900000,
++                "chunkTimeout": False,
++            },
++            "models": models,
++        }
++    },
++}
++# La variante elegida con --modo queda por defecto en build/plan solo
++# si el modelo inicial soporta thinking (si no, Ollama lo rechazaría).
++if modo not in ("normal", "fast") and thinking.get(default_model):
++    ref = f"rebug/{default_model}#{modo}"
++    cfg["agents"] = {"build": {"model": ref}, "plan": {"model": ref}}
++
++with open(sys.argv[1], "w", encoding="utf-8") as f:
++    json.dump(cfg, f, indent=2, ensure_ascii=False)
++    f.write("\n")
++__REBUG_CLI_CFG__
++
++  export OPENCODE_CONFIG_DIR="$iso/config"
++  export XDG_CONFIG_HOME="$iso/xdg-config"
++  export XDG_DATA_HOME="$iso/data" XDG_CACHE_HOME="$iso/cache" XDG_STATE_HOME="$iso/state"
++  # Sin red ni catálogo al arrancar: responde ya y solo conoce Rebug local.
++  export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_DISABLE_AUTOUPDATE=1
++  unset OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CLI_CONFIG_CONTENT OPENCODE_FLAGS
++
++  # Precarga del modelo elegido en segundo plano (best-effort): la TUI
++  # abre al instante y el primer mensaje ya no paga la carga en frío.
++  local _warm_body=""
++  _warm_body="$(REBUG_CLI_WARM_MODEL="$modelo_cli" python3 -c 'import json,os; print(json.dumps({"model": os.environ["REBUG_CLI_WARM_MODEL"], "stream": False, "keep_alive": "24h", "options": {"num_predict": 1}, "messages": [{"role": "user", "content": "hola"}]}))')"
++  nohup curl --noproxy '*' -fsS --max-time 600 -X POST "http://${HOST_HTTP}/api/chat" \
++    -H 'Content-Type: application/json' -d "$_warm_body" >/dev/null 2>&1 &
++
++  echo ">>> Rebug CLI · OpenCode aislado · proveedor Rebug · modelo rebug/$modelo_cli · modo $_modo_cli · $(printf '%s\n' "$_modelos" | wc -l) modelos locales · workspace: $PWD" >&2
++  echo ">>> Config/datos temporales en $iso (se borran al salir; tu OpenCode normal no se toca)." >&2
++  local estado=0
++  "$oc_bin" --standalone "$@" || estado=$?
++  exit "$estado"
++}
++
+ case "${1:-}" in
+   "") run_chat "" ;;
+   run)
+@@ -332,6 +598,8 @@ case "${1:-}" in
+   pull|push|list|ps|show|cp|rm|stop|create|launch)
+     ensure_server
+     exec "$BIN" "$@" ;;
++  cli|opencode)
++    shift; run_opencode_cli "$@" ;;
+   *)
+     # `rebug "haz esta tarea"` = prompt con el modelo por defecto.
+     if [ $# -gt 0 ] && _es_prompt "$1"; then run_chat "" "$OLLAMA_MODEL" "$@"; fi
+@@ -932,6 +1200,47 @@ rebug command                             Mostrar esta lista de comandos
+ rebug status                              ¿Servidor arriba? Modelos cargados
+ rebug apagar                              Parar el servidor auto-arrancado
+ 
++OPENCODE / @opencode/cli (aislado y temporal, solo con «rebug cli»)
++-------------------------------------------------------------------
++rebug cli                               OpenCode con el modelo por defecto de Rebug
++rebug cli <modelo>                      OpenCode con ese modelo local (p. ej. rebug cli qwen2.5:7b)
++rebug cli latest                        OpenCode con el modelo local descargado más recientemente
++rebug cli run "tarea..."                Igual, pasando args a opencode (run, --auto, rutas...)
++rebug cli --help                        Ayuda de opencode (directa, sin servidor)
++rebug cli latest --modo high            Modo OpenCode por defecto al arrancar: normal|high|xhigh|max
++rebug cli latest --modo max run "..."   (también --mode/--effort, --modo=high, REBUG_CLI_MODO=high)
++  · Si falta @opencode/cli lo instala una vez con:
++      npm install -g @opencode/cli --allow-scripts=@opencode/cli --force
++    Si ya está instalado, no toca nada. Requiere npm solo para instalarlo
++    y python3 para generar la config temporal (el binario debe ser el de
++    @opencode/cli, V2; REBUG_OPENCODE_BIN=<ruta> lo fuerza).
++  · En OpenCode aparece el proveedor «Rebug» (rebug/<modelo>) con TODOS
++    tus modelos descargados de Ollama. Cada modelo anuncia sus
++    capacidades reales (tools/visión/thinking vía /api/show) y su
++    contexto máximo. El modelo elegido se precarga en segundo plano.
++  · MODOS OpenCode (variante del modelo, cámbiala en /models o con
++    --modo al arrancar): normal (sin reasoning_effort) siempre; y solo
++    si el modelo soporta thinking, high/xhigh/max con
++    reasoning_effort=high (Ollama rechaza reasoning en modelos que no
++    razonan, por eso no se activan ahí). Contexto anunciado: normal
++    >=8k, high 16k, xhigh|max 32k (topado al máximo del modelo). Ojo:
++    el endpoint /v1 de Ollama fija el contexto cargado del servidor
++    (OLLAMA_CONTEXT_LENGTH de config.env; 16384 en instalaciones
++    nuevas), así que sube ese valor si quieres 32k de verdad.
++  · TODO ACTIVADO en la sesión aislada: leer/editar/crear/borrar
++    archivos, shell (comandos, git...), glob/grep, subagentes, skills
++    y navegación web (webfetch de URLs; websearch con el proveedor
++    tinyfish, clave opcional TINYFISH_API_KEY). Code Mode (execute)
++    siempre activado, como en OpenCode normal. Todo con permiso
++    concedido salvo leer
++    .env (pide aprobación). El workspace es la carpeta actual: crea,
++    edita y borra dentro de tu repo. Modelos locales en CPU: el primer
++    token puede tardar minutos (timeout de cabecera: 15 min).
++  · Aislado: config/datos/sesiones en una carpeta temporal que se borra
++    al salir (--standalone + XDG propios). Tu OpenCode/config normal y
++    el resto de comandos de rebug no se tocan. El workspace sigue
++    siendo la carpeta actual, como siempre.
++
+ MODOS (esfuerzo, como en OpenCode)
+ ----------------------------------
+ rebug fast <modelo> [prompt...]           Modo fast: corto y pocos pasos (sin modelo: llama3.2:1b)
+@@ -1131,9 +1440,10 @@ MEM_GB=8
+ if [ -r /proc/meminfo ]; then
+   MEM_GB="$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))"
+ fi
+-CTX=4096; LOADED=1
++# 16384: el prompt/agente de OpenCode (rebug cli) no cabe en 4096.
++CTX=16384; LOADED=1
+ [ "$MEM_GB" -ge 12 ] && LOADED=2
+-[ "$MEM_GB" -lt 8 ] && CTX=2048
++[ "$MEM_GB" -lt 8 ] && CTX=8192
+ cat > "$STAGE/config.env" <<EOF
+ # Generado por boxinstall.sh (${CORES} cores, ${MEM_GB} GiB RAM). Edítalo a mano.
+ OLLAMA_HOST=127.0.0.1:11434
+@@ -1211,6 +1521,7 @@ Uso desde cualquier carpeta (raíz incluida):
+   rebug "tarea en lenguaje natural"  # prompt suelto, modelo por defecto
+   rebug fast                       # rápido: llama3.2:1b, respuestas cortas
+   rebug warm [modelo]              # precargar modelo + caché (quita el frío)
++  rebug cli [modelo]               # OpenCode (@opencode/cli) aislado con tus modelos locales
+   ollama list                      # modelos del sistema (/var/lib/rebug/models)
+ Si `rebug` no se encuentra, abre una terminal nueva (PATH) o:
+   export PATH=/usr/local/bin:$PATH
+diff --git a/rebug-portable/comandos.txt b/rebug-portable/comandos.txt
+index 168c9d4..13f5fa6 100644
+--- a/rebug-portable/comandos.txt
++++ b/rebug-portable/comandos.txt
+@@ -22,6 +22,47 @@ rebug command                             Mostrar esta lista de comandos
+ rebug status                              ¿Servidor arriba? Modelos cargados
+ rebug apagar                              Parar el servidor auto-arrancado
+ 
++OPENCODE / @opencode/cli (aislado y temporal, solo con «rebug cli»)
++-------------------------------------------------------------------
++rebug cli                               OpenCode con el modelo por defecto de Rebug
++rebug cli <modelo>                      OpenCode con ese modelo local (p. ej. rebug cli qwen2.5:7b)
++rebug cli latest                        OpenCode con el modelo local descargado más recientemente
++rebug cli run "tarea..."                Igual, pasando args a opencode (run, --auto, rutas...)
++rebug cli --help                        Ayuda de opencode (directa, sin servidor)
++rebug cli latest --modo high            Modo OpenCode por defecto al arrancar: normal|high|xhigh|max
++rebug cli latest --modo max run "..."   (también --mode/--effort, --modo=high, REBUG_CLI_MODO=high)
++  · Si falta @opencode/cli lo instala una vez con:
++      npm install -g @opencode/cli --allow-scripts=@opencode/cli --force
++    Si ya está instalado, no toca nada. Requiere npm solo para instalarlo
++    y python3 para generar la config temporal (el binario debe ser el de
++    @opencode/cli, V2; REBUG_OPENCODE_BIN=<ruta> lo fuerza).
++  · En OpenCode aparece el proveedor «Rebug» (rebug/<modelo>) con TODOS
++    tus modelos descargados de Ollama. Cada modelo anuncia sus
++    capacidades reales (tools/visión/thinking vía /api/show) y su
++    contexto máximo. El modelo elegido se precarga en segundo plano.
++  · MODOS OpenCode (variante del modelo, cámbiala en /models o con
++    --modo al arrancar): normal (sin reasoning_effort) siempre; y solo
++    si el modelo soporta thinking, high/xhigh/max con
++    reasoning_effort=high (Ollama rechaza reasoning en modelos que no
++    razonan, por eso no se activan ahí). Contexto anunciado: normal
++    >=8k, high 16k, xhigh|max 32k (topado al máximo del modelo). Ojo:
++    el endpoint /v1 de Ollama fija el contexto cargado del servidor
++    (OLLAMA_CONTEXT_LENGTH de config.env; 16384 en instalaciones
++    nuevas), así que sube ese valor si quieres 32k de verdad.
++  · TODO ACTIVADO en la sesión aislada: leer/editar/crear/borrar
++    archivos, shell (comandos, git...), glob/grep, subagentes, skills
++    y navegación web (webfetch de URLs; websearch con el proveedor
++    tinyfish, clave opcional TINYFISH_API_KEY). Code Mode (execute)
++    siempre activado, como en OpenCode normal. Todo con permiso
++    concedido salvo leer
++    .env (pide aprobación). El workspace es la carpeta actual: crea,
++    edita y borra dentro de tu repo. Modelos locales en CPU: el primer
++    token puede tardar minutos (timeout de cabecera: 15 min).
++  · Aislado: config/datos/sesiones en una carpeta temporal que se borra
++    al salir (--standalone + XDG propios). Tu OpenCode/config normal y
++    el resto de comandos de rebug no se tocan. El workspace sigue
++    siendo la carpeta actual, como siempre.
++
+ MODOS (esfuerzo, como en OpenCode)
+ ----------------------------------
+ rebug fast <modelo> [prompt...]           Modo fast: corto y pocos pasos (sin modelo: llama3.2:1b)
+diff --git a/rebug-portable/config.env b/rebug-portable/config.env
+index c443921..1955109 100644
+--- a/rebug-portable/config.env
++++ b/rebug-portable/config.env
+@@ -6,6 +6,6 @@ OLLAMA_MAX_LOADED_MODELS=2
+ OLLAMA_NUM_PARALLEL=1
+ OLLAMA_FLASH_ATTENTION=1
+ OLLAMA_KV_CACHE_TYPE=q4_0
+-OLLAMA_CONTEXT_LENGTH=4096
++OLLAMA_CONTEXT_LENGTH=16384
+ OLLAMA_THREADS=4
+ REBUG_MODO=normal
+diff --git a/rebug-portable/empaquetar.sh b/rebug-portable/empaquetar.sh
+index e7d2bb6..143155b 100755
+--- a/rebug-portable/empaquetar.sh
++++ b/rebug-portable/empaquetar.sh
+@@ -9,7 +9,7 @@
+ #   * descarga Ollama oficial solo si falta (o BOXINSTALL_FORCE_OLLAMA=1)
+ #     y lo deja en /usr/local/lib/ollama (+ symlink en /usr/local/bin);
+ #   * instala rebug/agente en /usr/local/share/rebug y config en
+-#     /etc/rebug/config.env (ctx 4096, keep-alive 24h, modelos en
++#     /etc/rebug/config.env (ctx 16384, keep-alive 24h, modelos en
+ #     /var/lib/rebug/models), con servicio systemd si está activo;
+ #   * descarga el modelo por defecto (BOXINSTALL_MODEL, llama3.2:3b;
+ #     `none` para saltar) y lo precarga con warm desde /.
+@@ -195,9 +195,10 @@ MEM_GB=8
+ if [ -r /proc/meminfo ]; then
+   MEM_GB="$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))"
+ fi
+-CTX=4096; LOADED=1
++# 16384: el prompt/agente de OpenCode (rebug cli) no cabe en 4096.
++CTX=16384; LOADED=1
+ [ "$MEM_GB" -ge 12 ] && LOADED=2
+-[ "$MEM_GB" -lt 8 ] && CTX=2048
++[ "$MEM_GB" -lt 8 ] && CTX=8192
+ cat > "$STAGE/config.env" <<EOF
+ # Generado por boxinstall.sh (${CORES} cores, ${MEM_GB} GiB RAM). Edítalo a mano.
+ OLLAMA_HOST=127.0.0.1:11434
+@@ -275,6 +276,7 @@ Uso desde cualquier carpeta (raíz incluida):
+   rebug "tarea en lenguaje natural"  # prompt suelto, modelo por defecto
+   rebug fast                       # rápido: llama3.2:1b, respuestas cortas
+   rebug warm [modelo]              # precargar modelo + caché (quita el frío)
++  rebug cli [modelo]               # OpenCode (@opencode/cli) aislado con tus modelos locales
+   ollama list                      # modelos del sistema (/var/lib/rebug/models)
+ Si `rebug` no se encuentra, abre una terminal nueva (PATH) o:
+   export PATH=/usr/local/bin:$PATH
+diff --git a/rebug-portable/install-nuestro.sh b/rebug-portable/install-nuestro.sh
+index d0a6cee..f2bbfbb 100755
+--- a/rebug-portable/install-nuestro.sh
++++ b/rebug-portable/install-nuestro.sh
+@@ -84,11 +84,11 @@ if [ -r /proc/meminfo ]; then
+   MEM_GB="$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))"
+ fi
+ 
+-PARALLEL=1; LOADED=1; CTX=4096; KV="q4_0"
++PARALLEL=1; LOADED=1; CTX=16384; KV="q4_0"
+ [ "$CORES" -ge 8 ]  && PARALLEL=2
+ [ "$CORES" -ge 16 ] && PARALLEL=4
+ if [ "$MEM_GB" -ge 12 ]; then LOADED=2; fi
+-if [ "$MEM_GB" -lt 8 ];  then CTX=2048; KV="q4_0"; fi
++if [ "$MEM_GB" -lt 8 ];  then CTX=8192; KV="q4_0"; fi
+ 
+ cat > "$ROOT/config.env" <<EOF
+ # Generado por install-nuestro.sh (${CORES} cores, ${MEM_GB} GiB RAM). Edítalo a mano cuando quieras.
+diff --git a/rebug-portable/install-sistema.sh b/rebug-portable/install-sistema.sh
+index 16f3818..0a3a246 100755
+--- a/rebug-portable/install-sistema.sh
++++ b/rebug-portable/install-sistema.sh
+@@ -4,7 +4,7 @@
+ #   * /usr/local/bin/ollama         -> lib/ollama/bin/ollama
+ #   * /usr/local/bin/rebug          -> /usr/local/share/rebug/rebug
+ #   * /usr/local/share/rebug/       agente.py, prompt.txt, comandos.txt
+-#   * /etc/rebug/config.env         config rápida (ctx 4096, keep-alive 24h…)
++#   * /etc/rebug/config.env         config rápida (ctx 16384, keep-alive 24h…)
+ #   * /var/lib/rebug/models/        modelos (se migran los del portable si hay)
+ #   * /etc/systemd/system/rebug.service  (si systemctl está activo: enable --now)
+ # Uso desde cualquier carpeta:  rebug run <modelo> · rebug fast · ollama list
+@@ -120,11 +120,11 @@ MEM_GB=8
+ if [ -r /proc/meminfo ]; then
+   MEM_GB="$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))"
+ fi
+-CTX=4096; LOADED=1
++CTX=16384; LOADED=1
+ # Con >=12 GiB caben 3B+1B cargados a la vez: cambiar de modelo no
+ # descarga el runner ni pierde su caché de prompt (recargar = 2-7 s).
+ [ "$MEM_GB" -ge 12 ] && LOADED=2
+-[ "$MEM_GB" -lt 8 ] && CTX=2048
++[ "$MEM_GB" -lt 8 ] && CTX=8192
+ TMP="$(mktemp)"
+ cat > "$TMP" <<EOF
+ # Generado por install-sistema.sh (${CORES} cores, ${MEM_GB} GiB RAM). Edítalo a mano.
+diff --git a/rebug-portable/rebug b/rebug-portable/rebug
+index fa251e7..bbaef0f 100755
+--- a/rebug-portable/rebug
++++ b/rebug-portable/rebug
+@@ -11,6 +11,10 @@
+ #   `rebug run --modo high <modelo> ...`, o `/modo high` dentro del chat.
+ #   rebug fast                      Modo rápido con llama3.2:1b (sin modelo explícito).
+ #   rebug warm [modelo]             Precargar modelo + caché del prefijo (quita el frío).
++#   rebug cli [modelo] [args...]    OpenCode (@opencode/cli) aislado y temporal
++#                                     con TODOS tus modelos locales de Ollama
++#                                     (proveedor «Rebug»); instala @opencode/cli
++#                                     si falta y no toca el OpenCode normal.
+ #   rebug prompt [ver|restaurar]    Editar/ver/restaurar la descripción del bot (prompt.txt).
+ #   rebug command                   Listar todos los comandos (comandos.txt).
+ #   rebug apagar                    Parar el servidor en segundo plano.
+@@ -55,7 +59,7 @@ export OLLAMA_MODEL="${OLLAMA_MODEL:-llama3.2:3b}"
+ if [ $# -gt 0 ]; then
+   _args=("$@")
+   case "${_args[0]:-}" in
+-    run|agente|agent|chat|chat-tools|run-puro)
++    run|agente|agent|chat|chat-tools|run-puro|cli|opencode)
+       case "${_args[1]:-}" in
+         model|modelo) _args[1]="$OLLAMA_MODEL" ;;
+         --modo|--mode|--effort)
+@@ -238,6 +242,268 @@ _es_prompt() {
+   return 0
+ }
+ 
++# --- rebug cli: OpenCode (@opencode/cli) aislado, temporal y efímero ---
++# Solo existe en esta rama: usa el MISMO servidor Ollama local y los
++# modelos ya descargados (proveedor «Rebug»: rebug/<modelo>), pero con
++# config/datos/sesiones en una carpeta temporal propia (--standalone +
++# XDG_* propios) que se borra al salir. El OpenCode normal del usuario
++# y el resto de comandos de rebug quedan intactos.
++#   rebug cli                  modelo por defecto (o el más reciente descargado)
++#   rebug cli latest [args]    el modelo local descargado más recientemente
++#   rebug cli ... --modo high  variantes OpenCode normal|high|xhigh|max
++#   rebug cli <modelo> [args]  ese modelo local; el resto pasa a opencode
++#   rebug cli run "..."        args de opencode tal cual (run, --help...)
++run_opencode_cli() {
++  # 1) Binario de @opencode/cli: si ya está, se ignora; si falta, se
++  #    instala una sola vez con el comando oficial. Un binario `opencode`
++  #    suelto solo vale si es V2 (p. ej. instalado por curl); el de V1
++  #    (opencode-ai) no entiende esta config, así que manda el paquete npm.
++  local oc_bin="" _npm_prefix="" _ver=""
++  _npm_prefix="$(command -v npm >/dev/null 2>&1 && npm prefix -g 2>/dev/null || true)"
++  if [ -n "${REBUG_OPENCODE_BIN:-}" ] && [ -x "${REBUG_OPENCODE_BIN}" ]; then
++    oc_bin="$REBUG_OPENCODE_BIN"
++  elif [ -n "$_npm_prefix" ] && npm list -g @opencode/cli --depth=0 2>/dev/null | grep -q '@opencode/cli@'; then
++    if command -v opencode >/dev/null 2>&1; then oc_bin="$(command -v opencode)"
++    elif [ -x "$_npm_prefix/bin/opencode" ]; then oc_bin="$_npm_prefix/bin/opencode"; fi
++  elif command -v opencode >/dev/null 2>&1; then
++    _ver="$(opencode --version 2>/dev/null | head -n 1 || true)"
++    case "$_ver" in *v[2-9].*) oc_bin="$(command -v opencode)" ;; esac
++  fi
++  if [ -z "$oc_bin" ]; then
++    command -v npm >/dev/null 2>&1 || {
++      echo "ERROR: falta npm (Node.js) para instalar @opencode/cli (https://nodejs.org/)." >&2; exit 1; }
++    echo ">>> No está @opencode/cli: instalándolo..." >&2
++    npm install -g @opencode/cli --allow-scripts=@opencode/cli --force
++    hash -r 2>/dev/null || true
++    _npm_prefix="$(npm prefix -g 2>/dev/null || true)"
++    if [ -n "$_npm_prefix" ] && [ -x "$_npm_prefix/bin/opencode" ]; then
++      oc_bin="$_npm_prefix/bin/opencode"
++    elif command -v opencode >/dev/null 2>&1; then
++      oc_bin="$(command -v opencode)"
++    fi
++  fi
++  [ -n "$oc_bin" ] && [ -x "$oc_bin" ] || {
++    echo "ERROR: @opencode/cli no dejó un binario 'opencode' ejecutable (npm prefix -g: ${_npm_prefix:-?})." >&2; exit 1; }
++
++  # Ayuda/versión de OpenCode: directa, sin servidor ni modelos.
++  case "${1:-}" in
++    -h|--help|-v|--version) exec "$oc_bin" "$@" ;;
++  esac
++
++  # 2) Servidor local de siempre + inventario de modelos DESCARGADOS.
++  ensure_server
++  command -v python3 >/dev/null 2>&1 || {
++    echo "ERROR: falta python3 (rebug cli lo necesita para leer los modelos y generar la config temporal)." >&2; exit 1; }
++  local _tags="" _modelos="" modelo_cli="" _ctx=""
++  _tags="$(curl --noproxy '*' -fsS --max-time 5 "http://${HOST_HTTP}/api/tags")" || {
++    echo "ERROR: el servidor Ollama no respondió en /api/tags ($OLLAMA_HOST)." >&2; exit 1; }
++  # El más reciente primero: modified_at de /api/tags (cuándo se
++  # descargó/creó el modelo); sin ese campo manda el orden del servidor.
++  _modelos="$(printf '%s' "$_tags" | python3 -c 'import json,sys; ms=[m for m in json.load(sys.stdin).get("models", []) if m.get("name")]; ms.sort(key=lambda m: m.get("modified_at") or "", reverse=True); [print(m["name"]) for m in ms]')"
++  [ -n "$_modelos" ] || {
++    echo "ERROR: no hay modelos locales descargados. Descarga uno: rebug pull ${OLLAMA_MODEL:-llama3.2:3b}" >&2; exit 1; }
++
++  # Modo OpenCode (como en el resto de rebug): --modo/--mode/--effort se
++  # consume aquí y fija la variante por defecto + el contexto anunciado;
++  # todo lo demás pasa a opencode tal cual. Def.: REBUG_CLI_MODO|normal.
++  local _modo_cli="" _args2=()
++  _modo_cli="$(modo_de_arg "${REBUG_CLI_MODO:-normal}")" || {
++    echo "ERROR: REBUG_CLI_MODO no válido: ${REBUG_CLI_MODO} (normal|high|xhigh|max)" >&2; exit 1; }
++  while [ $# -gt 0 ]; do
++    case "$1" in
++      --modo|--mode|--effort)
++        [ $# -ge 2 ] || { echo "ERROR: $1 necesita un valor (normal|high|xhigh|max)" >&2; exit 1; }
++        _modo_cli="$(modo_de_arg "$2")" || { echo "ERROR: modo no válido: $2 (normal|high|xhigh|max)" >&2; exit 1; }
++        shift 2 ;;
++      --modo=*|--mode=*|--effort=*)
++        _modo_cli="$(modo_de_arg "${1#*=}")" || { echo "ERROR: modo no válido: ${1#*=} (normal|high|xhigh|max)" >&2; exit 1; }
++        shift ;;
++      *) _args2+=("$1"); shift ;;
++    esac
++  done
++  [ "$_modo_cli" = fast ] && _modo_cli=normal
++  if [ "${#_args2[@]}" -gt 0 ]; then set -- "${_args2[@]}"; else set --; fi
++  unset _args2
++
++  # 3) Modelo inicial: el 1er argumento solo se consume como modelo si
++  #    es `latest` (el más reciente, 1º de la lista ordenada), está
++  #    descargado, es el comodín model/modelo ya traducido al defecto,
++  #    o un nombre sin tag de un modelo :latest. Cualquier otra cosa
++  #    (run, --auto, una ruta...) pasa tal cual a opencode.
++  if [ $# -gt 0 ]; then
++    if [ "$1" = "latest" ]; then
++      modelo_cli="$(printf '%s\n' "$_modelos" | head -n 1)"; shift
++    elif [ "$1" = "$OLLAMA_MODEL" ]; then modelo_cli="$1"; shift
++    elif printf '%s\n' "$_modelos" | grep -qxF -- "$1"; then modelo_cli="$1"; shift
++    elif printf '%s\n' "$_modelos" | grep -qxF -- "$1:latest"; then modelo_cli="$1:latest"; shift; fi
++  fi
++  if [ -z "$modelo_cli" ] || ! printf '%s\n' "$_modelos" | grep -qxF -- "$modelo_cli"; then
++    if printf '%s\n' "$_modelos" | grep -qxF -- "$OLLAMA_MODEL"; then modelo_cli="$OLLAMA_MODEL"
++    else modelo_cli="$(printf '%s\n' "$_modelos" | head -n 1)"; fi
++  fi
++
++  # 4) Aislamiento temporal: todo el estado de OpenCode vive en una
++  #    carpeta mktemp que se borra al salir (trap, también con Ctrl+C).
++  case "${OLLAMA_CONTEXT_LENGTH:-4096}" in
++    ''|*[!0-9]*) _ctx=4096 ;;
++    0) _ctx=4096 ;;
++    *) _ctx="$OLLAMA_CONTEXT_LENGTH" ;;
++  esac
++  # Contexto deseado según el modo (el generador lo topa al máximo real
++  # de cada modelo vía /api/show): normal>=8k, high 16k, xhigh|max 32k.
++  local _modo_ctx=8192
++  case "$_modo_cli" in
++    high) _modo_ctx=16384 ;;
++    xhigh|max) _modo_ctx=32768 ;;
++  esac
++  local iso=""
++  iso="$(mktemp -d "${TMPDIR:-/tmp}/rebug-cli.XXXXXX")" || { echo "ERROR: mktemp -d falló." >&2; exit 1; }
++  REBUG_CLI_ISO="$iso"
++  trap 'rm -rf -- "$REBUG_CLI_ISO"' EXIT
++  trap 'exit 130' INT
++  trap 'exit 143' TERM
++  mkdir -p "$iso/config" "$iso/xdg-config" "$iso/data" "$iso/cache" "$iso/state"
++
++  # Config V2 efímera: proveedor «Rebug» (OpenAI-compatible contra el
++  # Ollama local) con cada modelo descargado tal cual, capacidades y
++  # variantes según /api/show de cada modelo (thinking/tools/vision y
++  # contexto máximo real). Permisos: todo activado (archivos, shell,
++  # web, subagentes, skills) salvo leer .env, que pide aprobación.
++  REBUG_CLI_TAGS="$_tags" REBUG_CLI_HOST="$HOST_HTTP" REBUG_CLI_CTX="$_ctx" \
++  REBUG_CLI_MODE_CTX="$_modo_ctx" REBUG_CLI_MODO="$_modo_cli" \
++  REBUG_CLI_DEFAULT="$modelo_cli" python3 - "$iso/config/opencode.json" <<'__REBUG_CLI_CFG__'
++import json, os, sys, urllib.request
++
++host = os.environ["REBUG_CLI_HOST"]
++server_ctx = int(os.environ["REBUG_CLI_CTX"])
++mode_ctx = int(os.environ["REBUG_CLI_MODE_CTX"])
++modo = os.environ.get("REBUG_CLI_MODO", "normal")
++default_model = os.environ["REBUG_CLI_DEFAULT"]
++
++
++def show(name):
++    """Capacidades reales del modelo en Ollama (best-effort)."""
++    try:
++        req = urllib.request.Request(
++            "http://" + host + "/api/show",
++            data=json.dumps({"name": name}).encode(),
++            headers={"Content-Type": "application/json"})
++        with urllib.request.urlopen(req, timeout=3) as r:
++            return json.loads(r.read() or b"{}")
++    except Exception:
++        return {}
++
++
++def model_ctx(info):
++    vals = [v for k, v in (info or {}).items()
++            if k.endswith("context_length") and isinstance(v, (int, float))]
++    return int(max(vals)) if vals else None
++
++
++# Solo para modelos con thinking: reasoning_effort en un modelo que no
++# razona hace que Ollama responda 400. El contexto va en body.options
++# (la petición lo lleva; el servidor /v1 fija el suyo, ver comandos.txt).
++VARIANTES_THINKING = [
++    {"id": "high", "settings": {"reasoningEffort": "high", "temperature": 0.2}},
++    {"id": "xhigh", "settings": {"reasoningEffort": "high", "temperature": 0.2},
++     "body": {"options": {"num_ctx": 32768}}},
++    {"id": "max", "settings": {"reasoningEffort": "high", "temperature": 0.1},
++     "body": {"options": {"num_ctx": 32768, "num_predict": 8192}}},
++]
++
++models = {}
++thinking = {}
++for m in json.loads(os.environ["REBUG_CLI_TAGS"]).get("models", []):
++    name = m.get("name")
++    if not name:
++        continue
++    s = show(name)
++    caps = s.get("capabilities") or []
++    thinking[name] = "thinking" in caps
++    eff = max(server_ctx, mode_ctx)
++    mc = model_ctx(s.get("model_info"))
++    if mc:
++        eff = min(eff, mc)
++    variants = [{"id": "normal", "settings": {"temperature": 0.2}}]
++    if thinking[name]:
++        variants += VARIANTES_THINKING
++    models[name] = {
++        "name": name,
++        "capabilities": {
++            "tools": ("tools" in caps) if caps else True,
++            "input": ["text", "image"] if "vision" in caps else ["text"],
++            "output": ["text"],
++        },
++        "limit": {"context": eff, "output": min(4096, eff)},
++        "variants": variants,
++    }
++
++cfg = {
++    "$schema": "https://opencode.ai/config.json",
++    "model": "rebug/" + default_model,
++    "update": "disable",
++    "websearch": {"provider": "tinyfish"},
++    "permissions": [
++        {"action": a, "resource": "*", "effect": "allow"}
++        for a in ("read", "edit", "glob", "grep", "shell", "webfetch",
++                  "websearch", "subagent", "skill", "question",
++                  "external_directory")
++    ] + [
++        # Code Mode (execute) siempre activado, como en OpenCode normal.
++        {"action": "execute", "resource": "*", "effect": "allow"},
++        {"action": "read", "resource": "*.env", "effect": "ask"},
++        {"action": "read", "resource": "*.env.*", "effect": "ask"},
++        {"action": "read", "resource": "*.env.example", "effect": "allow"},
++    ],
++    "providers": {
++        "rebug": {
++            "name": "Rebug",
++            "package": "@opencode/ai/providers/openai-compatible",
++            "settings": {
++                "baseURL": "http://" + host + "/v1",
++                "apiKey": "ollama",
++                # Modelos locales en CPU: el primer token (carga +
++                # prefill del prompt de OpenCode) puede tardar minutos;
++                # sin esto OpenCode corta a los 5 min por defecto.
++                "headerTimeout": 900000,
++                "chunkTimeout": False,
++            },
++            "models": models,
++        }
++    },
++}
++# La variante elegida con --modo queda por defecto en build/plan solo
++# si el modelo inicial soporta thinking (si no, Ollama lo rechazaría).
++if modo not in ("normal", "fast") and thinking.get(default_model):
++    ref = f"rebug/{default_model}#{modo}"
++    cfg["agents"] = {"build": {"model": ref}, "plan": {"model": ref}}
++
++with open(sys.argv[1], "w", encoding="utf-8") as f:
++    json.dump(cfg, f, indent=2, ensure_ascii=False)
++    f.write("\n")
++__REBUG_CLI_CFG__
++
++  export OPENCODE_CONFIG_DIR="$iso/config"
++  export XDG_CONFIG_HOME="$iso/xdg-config"
++  export XDG_DATA_HOME="$iso/data" XDG_CACHE_HOME="$iso/cache" XDG_STATE_HOME="$iso/state"
++  # Sin red ni catálogo al arrancar: responde ya y solo conoce Rebug local.
++  export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_DISABLE_AUTOUPDATE=1
++  unset OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CLI_CONFIG_CONTENT OPENCODE_FLAGS
++
++  # Precarga del modelo elegido en segundo plano (best-effort): la TUI
++  # abre al instante y el primer mensaje ya no paga la carga en frío.
++  local _warm_body=""
++  _warm_body="$(REBUG_CLI_WARM_MODEL="$modelo_cli" python3 -c 'import json,os; print(json.dumps({"model": os.environ["REBUG_CLI_WARM_MODEL"], "stream": False, "keep_alive": "24h", "options": {"num_predict": 1}, "messages": [{"role": "user", "content": "hola"}]}))')"
++  nohup curl --noproxy '*' -fsS --max-time 600 -X POST "http://${HOST_HTTP}/api/chat" \
++    -H 'Content-Type: application/json' -d "$_warm_body" >/dev/null 2>&1 &
++
++  echo ">>> Rebug CLI · OpenCode aislado · proveedor Rebug · modelo rebug/$modelo_cli · modo $_modo_cli · $(printf '%s\n' "$_modelos" | wc -l) modelos locales · workspace: $PWD" >&2
++  echo ">>> Config/datos temporales en $iso (se borran al salir; tu OpenCode normal no se toca)." >&2
++  local estado=0
++  "$oc_bin" --standalone "$@" || estado=$?
++  exit "$estado"
++}
++
+ case "${1:-}" in
+   "") run_chat "" ;;
+   run)
+@@ -315,6 +581,8 @@ case "${1:-}" in
+   pull|push|list|ps|show|cp|rm|stop|create|launch)
+     ensure_server
+     exec "$BIN" "$@" ;;
++  cli|opencode)
++    shift; run_opencode_cli "$@" ;;
+   *)
+     # `rebug "haz esta tarea"` = prompt con el modelo por defecto.
+     if [ $# -gt 0 ] && _es_prompt "$1"; then run_chat "" "$OLLAMA_MODEL" "$@"; fi
+-- 
+2.56.0
+
